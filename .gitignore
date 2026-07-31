@@ -1,0 +1,16 @@
+# Visual Studio / IDE
+.vs/
+*.user
+*.suo
+
+# .NET build output
+**/bin/
+**/obj/
+
+# Local packaging and verification output
+dist/
+zipcheck/
+
+# Temporary local files
+BUILD_BRIO_OWNED_TEST.txt
+*.tmp

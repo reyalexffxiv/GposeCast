@@ -6,6 +6,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Plugin.Ipc;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility.Signatures;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
@@ -31,8 +33,8 @@ namespace GposeCast.Services;
 /// </remarks>
 public sealed class GposeImportService : IDisposable
 {
-    private const ushort SpawnStart = 200;
-    private const ushort SpawnEnd = 238;
+    private const ushort SpawnStart = 201;
+    private const ushort SpawnEnd = 439;
     private const int VfSize = 9;
     private const int ImportTimeoutMilliseconds = 10000;
     private const int MaxLinkedFashionAccessoryImports = 3;
@@ -44,6 +46,10 @@ public sealed class GposeImportService : IDisposable
     private readonly ActorScannerService actorScanner;
     private readonly Configuration configuration;
     private readonly object importLock = new();
+
+    private ICallGateSubscriber<bool, bool, bool, Task<IGameObject?>>? brioSpawnExAsync;
+    private ICallGateSubscriber<IGameObject, bool>? brioActorExists;
+    private bool brioIpcInitialized;
 
     private CancellationTokenSource? activeImportCancellationSource;
     private string? activeImportCancellationReason;
@@ -91,13 +97,14 @@ public sealed class GposeImportService : IDisposable
         this.configuration = configuration;
 
         TryInitializeSpawner();
+        TryInitializeBrioIpc();
     }
 
     /// <summary>Returns true when the actor can currently be imported into GPose.</summary>
     public bool CanImport(ActorEntry actor)
     {
         return clientState.IsGPosing
-            && initialized
+            && (initialized || IsBrioOwnedImportAvailable())
             && actor.IsOverworldActor
             && actor.IsPlayerCharacter
             && !actor.IsLocalPlayer
@@ -179,11 +186,14 @@ public sealed class GposeImportService : IDisposable
         try
         {
             var linkedAccessories = await FindLinkedCompanionActorsBeforeImportAsync(live, cancellationSource.Token);
-            var useLinkedChildImport = ShouldUseLinkedChildImport(live, linkedAccessories);
+            var useBrioOwnedImport = ShouldUseBrioOwnedImport(live);
+            var useLinkedChildImport = !useBrioOwnedImport && ShouldUseLinkedChildImport(live, linkedAccessories);
 
-            var importedActor = useLinkedChildImport
-                ? await CreateLinkedChildImportAsync(live, cancellationSource.Token)
-                : await CreateActorAsync(live, cancellationSource.Token);
+            var importedActor = useBrioOwnedImport
+                ? await CreateBrioOwnedImportAsync(live, cancellationSource.Token)
+                : useLinkedChildImport
+                    ? await CreateLinkedChildImportAsync(live, cancellationSource.Token)
+                    : await CreateActorAsync(live, cancellationSource.Token);
 
             var accessoryResult = BuildLinkedAccessoryResult(linkedAccessories, useLinkedChildImport);
             var accessoriesToProtect = configuration.HandleLinkedFashionAccessories
@@ -366,6 +376,204 @@ public sealed class GposeImportService : IDisposable
         return $"{baseStatus} Preserved {accessoryResult.Total} linked {accessoryLabel}.";
     }
 
+    /// <summary>Initializes Brio IPC subscribers if Brio's public actor API is available.</summary>
+    private void TryInitializeBrioIpc()
+    {
+        if (brioIpcInitialized)
+            return;
+
+        brioIpcInitialized = true;
+
+        try
+        {
+            brioSpawnExAsync = Plugin.PluginInterface.GetIpcSubscriber<bool, bool, bool, Task<IGameObject?>>("Brio.Actor.SpawnExAsync");
+            brioActorExists = Plugin.PluginInterface.GetIpcSubscriber<IGameObject, bool>("Brio.Actor.Exists");
+
+            if (brioSpawnExAsync.HasFunction)
+                Plugin.Log.Information("Gpose Cast: Brio.Actor.SpawnExAsync IPC detected; Brio-owned import path is available.");
+            else
+                Plugin.Log.Debug("Gpose Cast: Brio actor IPC not available; legacy GPose import path remains active.");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Verbose(ex, "Gpose Cast: Brio IPC initialization failed or Brio is not loaded.");
+            brioSpawnExAsync = null;
+            brioActorExists = null;
+        }
+    }
+
+    /// <summary>Returns true when Gpose Cast can ask Brio to create/own the GPose actor.</summary>
+    private bool IsBrioOwnedImportAvailable()
+    {
+        TryInitializeBrioIpc();
+        return brioSpawnExAsync?.HasFunction == true;
+    }
+
+    /// <summary>Prefers Brio-owned actors whenever Brio is loaded, so Brio also owns GPose teardown cleanup.</summary>
+    private bool ShouldUseBrioOwnedImport(ActorEntry source)
+    {
+        if (!IsBrioOwnedImportAvailable())
+            return false;
+
+        Plugin.Log.Debug($"Gpose Cast: using Brio-owned import path for {source.DisplayName}.");
+        return true;
+    }
+
+    /// <summary>
+    /// Creates a Brio-owned GPose actor through Brio IPC, then copies the selected overworld actor onto it.
+    /// Brio keeps ownership of the object, so its GPose-exit cleanup/revert path handles the actor it created.
+    /// </summary>
+    private async Task<ActorEntry> CreateBrioOwnedImportAsync(ActorEntry original, CancellationToken cancellationToken)
+    {
+        TryInitializeBrioIpc();
+        if (brioSpawnExAsync?.HasFunction != true)
+            throw new InvalidOperationException("Brio actor spawn IPC is not available.");
+
+        var spawnWithCompanionSlot = await framework.RunOnFrameworkThread(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var liveForCompanionCheck = actorScanner.FindAnyCurrent(original.Key, original.Name, original.ObjectKind) ?? original;
+            return configuration.HandleLinkedFashionAccessories && HasNativeSpawnedCompanion(liveForCompanionCheck);
+        });
+
+        var spawnedObject = await framework.RunOnFrameworkThread(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!clientState.IsGPosing)
+                throw new OperationCanceledException("GPose ended before Brio-owned import dispatch.", cancellationToken);
+
+            Plugin.Log.Information($"Gpose Cast: requesting Brio-owned GPose actor for {original.DisplayName}. SpawnWithCompanionSlot={spawnWithCompanionSlot}.");
+            return await brioSpawnExAsync.InvokeFunc(spawnWithCompanionSlot, false, false);
+        }).WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (spawnedObject is null || !spawnedObject.IsValid() || spawnedObject.Address == nint.Zero)
+            throw new InvalidOperationException("Brio returned no valid spawned actor.");
+
+        var imported = await framework.RunOnFrameworkThread(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!clientState.IsGPosing)
+                throw new OperationCanceledException("GPose ended before Brio-owned import copy.", cancellationToken);
+
+            var live = actorScanner.FindAnyCurrent(original.Key, original.Name, original.ObjectKind);
+            if (live is null || !CanImport(live))
+                throw new InvalidOperationException($"Source actor '{original.DisplayName}' is no longer a loaded supported player actor.");
+
+            CopySourceOntoBrioActor(live, spawnedObject, spawnWithCompanionSlot);
+
+            var entry = actorScanner.FromGameObject(spawnedObject)
+                ?? throw new InvalidOperationException("Brio-owned actor was spawned but could not be resolved in the object table.");
+
+            QueueDrawWhenReady(spawnedObject.Address, $"Brio-owned import {live.DisplayName}");
+            QueueCompanionDrawWhenReady(spawnedObject.Address, $"Brio-owned companion for {live.DisplayName}");
+
+            return entry.WithDisplayAlias(live.DisplayName);
+        });
+
+        return await WaitForBrioOwnedActorToSettleAsync(spawnedObject, imported, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Copies the selected source character data onto an actor that Brio created and owns.</summary>
+    private unsafe void CopySourceOntoBrioActor(ActorEntry source, IGameObject spawnedObject, bool includeCompanionCopyFlags)
+    {
+        if (source.Address == nint.Zero)
+            throw new InvalidOperationException($"Source actor '{source.DisplayName}' has no native address.");
+
+        if (spawnedObject.Address == nint.Zero)
+            throw new InvalidOperationException("Brio-owned spawned actor has no native address.");
+
+        var sourceNative = (Character*)source.Address;
+        var targetNative = (Character*)spawnedObject.Address;
+        if (sourceNative == null || targetNative == null || !sourceNative->GameObject.IsCharacter() || !targetNative->GameObject.IsCharacter())
+            throw new InvalidOperationException($"Cannot copy '{source.DisplayName}' onto Brio-owned actor because source or target is not a character.");
+
+        var weaponVisibility = CaptureWeaponVisibility(sourceNative);
+        var copyFlags = CharacterCopyFlags.Position | CharacterCopyFlags.WeaponHiding;
+        if (includeCompanionCopyFlags)
+            copyFlags |= CharacterCopyFlags.Companion | CharacterCopyFlags.Ornament | CharacterCopyFlags.Mount;
+
+        SetNativeGameObjectName(spawnedObject.Address, source.DisplayName);
+        targetNative->CharacterSetup.CopyFromCharacter(sourceNative, copyFlags);
+        RestoreWeaponVisibility(targetNative, weaponVisibility);
+
+        // Brio uses the same self-copy trick after cloning. Keep that handshake because it helps
+        // Glamourer/Penumbra finalize draw data on actors that were just created.
+        targetNative->CharacterSetup.CopyFromCharacter(targetNative, CharacterCopyFlags.None);
+        RestoreWeaponVisibility(targetNative, weaponVisibility);
+        SetNativeGameObjectName(spawnedObject.Address, source.DisplayName);
+
+        var position = sourceNative->GameObject.Position;
+        var rotation = sourceNative->GameObject.Rotation;
+        targetNative->GameObject.DefaultPosition = position;
+        targetNative->GameObject.Position = position;
+        targetNative->GameObject.DefaultRotation = rotation;
+        targetNative->GameObject.Rotation = rotation;
+
+        CreateObjectReferenceForSideEffects(spawnedObject.Address);
+        TryEnableDrawIfReady(spawnedObject.Address);
+        TryEnableCompanionDrawIfReady(spawnedObject.Address);
+
+        Plugin.Log.Information($"Gpose Cast: copied {source.DisplayName} onto Brio-owned actor at slot {spawnedObject.ObjectIndex}. CopyFlags={copyFlags}; WeaponVisibility={weaponVisibility}.");
+    }
+
+    /// <summary>Waits until Brio has attached the actor to its entity tree and the draw object is visible enough for Gpose Cast to use.</summary>
+    private async Task<ActorEntry> WaitForBrioOwnedActorToSettleAsync(IGameObject spawnedObject, ActorEntry imported, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 160; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var settled = await framework.RunOnFrameworkThread(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!clientState.IsGPosing)
+                    throw new OperationCanceledException("GPose ended while waiting for Brio-owned import.", cancellationToken);
+
+                var entry = actorScanner.FromGameObject(spawnedObject);
+                if (entry is null || entry.Address == nint.Zero || !entry.IsGposeActor || !entry.IsPlayerCharacter)
+                    return null;
+
+                TryEnableDrawIfReady(entry.Address);
+                TryEnableCompanionDrawIfReady(entry.Address);
+
+                if (!HasNativeDrawObject(entry))
+                    return null;
+
+                if (!TryBrioActorExists(spawnedObject))
+                    return null;
+
+                return entry.WithDisplayAlias(imported.DisplayAlias);
+            }).ConfigureAwait(false);
+
+            if (settled is not null)
+            {
+                Plugin.Log.Information($"Gpose Cast: Brio-owned import settled for {settled.DisplayName} at slot {settled.Key.ObjectIndex}.");
+                return settled;
+            }
+
+            await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException($"Timed out waiting for Brio-owned import '{imported.DisplayName}' to settle.");
+    }
+
+    /// <summary>Returns true when Brio has attached the actor, or true when the Exists endpoint is unavailable after a Brio spawn.</summary>
+    private bool TryBrioActorExists(IGameObject actor)
+    {
+        TryInitializeBrioIpc();
+        if (brioActorExists?.HasFunction != true)
+            return true;
+
+        try
+        {
+            return brioActorExists.InvokeFunc(actor);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.Verbose(ex, $"Gpose Cast: Brio.Actor.Exists failed for actor {actor.ObjectIndex}; continuing after native draw checks.");
+            return true;
+        }
+    }
+
     /// <summary>Returns true when the linked-child import path should be used for this import.</summary>
     private bool ShouldUseLinkedChildImport(ActorEntry source, IReadOnlyList<ActorEntry> linkedAccessories)
     {
@@ -521,9 +729,9 @@ public sealed class GposeImportService : IDisposable
                 throw new InvalidOperationException($"Source actor '{original.DisplayName}' is no longer a loaded supported player actor.");
 
             if (!TryDispatch(live, out var spawnIndex))
-                throw new InvalidOperationException("GPose object table is full. the GPose import range uses slots 200-238.");
+                throw new InvalidOperationException($"GPose object table is full. The GPose import range uses slots {SpawnStart}-{SpawnEnd}.");
 
-            return new PendingImport(spawnIndex, nint.Zero, live.Name, live.DisplayName, live.ObjectKind, RequireNameMatch: true, RequireDrawObject: false, SourceKey: live.Key);
+            return new PendingImport(spawnIndex, nint.Zero, live.Name, live.DisplayName, live.ObjectKind, RequireNameMatch: true, RequireDrawObject: true, SourceKey: live.Key);
         });
 
         while (true)
@@ -1012,7 +1220,7 @@ public sealed class GposeImportService : IDisposable
     private bool CanImportLinkedCompanionActor(ActorEntry actor)
     {
         return clientState.IsGPosing
-            && initialized
+            && (initialized || IsBrioOwnedImportAvailable())
             && actor.IsOverworldActor
             && (actor.IsFashionAccessory || actor.IsCompanionLike)
             && actor.IsICharacter

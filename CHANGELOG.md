@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0.7
+
+* Fixed the GPose actor import range to use slots 201-439 instead of the accidental 200-238 range.
+* Imports can now continue beyond the previous 38-actor ceiling, subject to GPose object-table availability.
+
+## 0.9.0.6
+
+* Build fix for the experimental Brio-owned spawn path: unwrap Brio.Actor.SpawnExAsync inside the framework-thread task instead of returning the nested task.
+* Added an experimental Brio-owned import path. When Brio IPC is available, Gpose Cast asks Brio to spawn the GPose actor, then copies the selected overworld actor onto that Brio-owned actor.
+* This avoids leaving Brio with externally-created GPose actors during GPose teardown.
+* Legacy GPoseActorEvent import remains as a fallback when Brio is not loaded.
+
 ## 0.9.0.3
 
 * Temporarily removed fashion accessory support due to incompatibilities with sync/penumbra/glamourer plugins.
