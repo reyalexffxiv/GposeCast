@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
   <PropertyGroup>
-    <Version>0.9.0.7</Version>
+    <Version>0.9.1.0</Version>
     <PackageProjectUrl>https://github.com/reyalexffxiv/GposeCast</PackageProjectUrl>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
     <IsPackable>false</IsPackable>
@@ -9,5 +9,10 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Assets\peepo_camera.png" LogicalName="GposeCast.Assets.peepo_camera.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Brio.API" Version="3.0.1" />
+    <PackageReference Include="Glamourer.Api" Version="2.8.2" />
+    <PackageReference Include="Penumbra.Api" Version="5.15.1" />
   </ItemGroup>
 </Project>

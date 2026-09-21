@@ -1,16 +1,31 @@
-# Visual Studio / IDE
-.vs/
-*.user
-*.suo
-
-# .NET build output
+# Build outputs
 **/bin/
 **/obj/
-
-# Local packaging and verification output
 dist/
 zipcheck/
 
-# Temporary local files
-BUILD_BRIO_OWNED_TEST.txt
+# IDE/user files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Machine-specific package configuration
+nuget.config
+
+# Logs, dumps, and temporary artifacts
+*.log
 *.tmp
+*.dmp
+*.zip
+!plugins/GposeCast.zip
+Thumbs.db
+.DS_Store
+
+# Internal/local release notes
+ARCHITECTURE.md
+TESTING.md
+RELEASE_READINESS.md
+docs/DALAMUD_TESTING.md
+LOCAL_BACKUP_NOTES.txt

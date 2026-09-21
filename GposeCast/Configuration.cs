@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Dalamud.Configuration;
 
 namespace GposeCast;
@@ -10,7 +11,7 @@ namespace GposeCast;
 public class Configuration : IPluginConfiguration
 {
     /// <summary>Dalamud configuration schema version.</summary>
-    public int Version { get; set; } = 6;
+    public int Version { get; set; } = 8;
 
     /// <summary>Default state for the compact actor list's player filter.</summary>
     public bool PlayersOnly { get; set; } = true;
@@ -45,23 +46,44 @@ public class Configuration : IPluginConfiguration
     /// <summary>Whether the main window should open automatically when GPose starts.</summary>
     public bool AutoOpenInGpose { get; set; } = true;
 
-    /// <summary>Legacy/disabled switch. Fashion accessory and mount preservation is temporarily shelved; imports use the stable legacy GPose event path.</summary>
-    public bool HandleLinkedFashionAccessories { get; set; } = false;
+    /// <summary>Root folder recursively scanned by the Pose Browser for standard .pose files.</summary>
+    public string PoseLibraryPath { get; set; } = string.Empty;
+
+    /// <summary>Favourite poses stored as paths relative to <see cref="PoseLibraryPath"/>.</summary>
+    public List<string> FavoritePosePaths { get; set; } = new();
+
+    /// <summary>Recently applied poses, newest first, stored relative to <see cref="PoseLibraryPath"/>.</summary>
+    public List<string> RecentPosePaths { get; set; } = new();
+
+    /// <summary>Selected high-resolution width used by Resolution Manager and its toggle hotkey.</summary>
+    public int HiResWidth { get; set; } = 3840;
+
+    /// <summary>Selected high-resolution height used by Resolution Manager and its toggle hotkey.</summary>
+    public int HiResHeight { get; set; } = 2160;
+
+    /// <summary>Main virtual-key code for the Resolution Manager toggle. Zero means unbound.</summary>
+    public int HiResToggleKey { get; set; } = 0;
+
+    /// <summary>Whether Ctrl is required for the Resolution Manager toggle.</summary>
+    public bool HiResToggleCtrl { get; set; } = false;
+
+    /// <summary>Whether Shift is required for the Resolution Manager toggle.</summary>
+    public bool HiResToggleShift { get; set; } = false;
+
+    /// <summary>Whether Alt is required for the Resolution Manager toggle.</summary>
+    public bool HiResToggleAlt { get; set; } = false;
+
+
+    /// <summary>
+    /// Crash/restart safety record for a temporary Resolution Manager session.
+    /// This is written before GPose Cast changes a Windows display mode and cleared only after
+    /// the original state has been verified again. If FFXIV or Dalamud terminates unexpectedly,
+    /// the next plugin load can recover the user's desktop/render state.
+    /// </summary>
+    public ResolutionRecoveryState? PendingResolutionRecovery { get; set; }
 
     /// <summary>Whether the compact main window should show the decorative camera peepo mascot.</summary>
     public bool ShowMascot { get; set; } = true;
-
-    /// <summary>Whether import/isolation diagnostic buttons and verbose debug dumps should be shown.</summary>
-    public bool EnableAccessoryDiagnostics { get; set; } = false;
-
-    /// <summary>Internal compatibility switch for the shelved 0.9 linked-child import path. Kept for config compatibility, but disabled in public builds.</summary>
-    public bool UseNativeCompanionCloneForLinkedAccessories { get; set; } = false;
-
-    /// <summary>Legacy field kept so old config files deserialize safely. The separate ornament clone path has been retired.</summary>
-    public bool CloneLinkedFashionAccessories { get; set; } = false;
-
-    /// <summary>Legacy field kept so old config files deserialize safely. The manual bind lab UI has been removed.</summary>
-    public bool AllowExperimentalAccessoryBindPatch { get; set; } = false;
 
     /// <summary>Legacy field kept so old config files deserialize safely. Gpose Cast now always closes the main window when GPose ends.</summary>
     public bool AutoCloseWhenLeavingGpose { get; set; } = true;
@@ -84,60 +106,31 @@ public class Configuration : IPluginConfiguration
             changed = true;
         }
 
-        if (Version < 3)
-        {
-            CloneLinkedFashionAccessories = false;
-            AllowExperimentalAccessoryBindPatch = false;
-            UseNativeCompanionCloneForLinkedAccessories = true;
-            Version = 3;
-            changed = true;
-        }
-
-        if (Version < 4)
-        {
-            // In 0.9.0.0, linked accessories and mounts become part of the normal import
-            // behavior instead of an experiment. Verbose diagnostics remain disabled.
-            HandleLinkedFashionAccessories = true;
-            UseNativeCompanionCloneForLinkedAccessories = true;
-            CloneLinkedFashionAccessories = false;
-            AllowExperimentalAccessoryBindPatch = false;
-            EnableAccessoryDiagnostics = false;
-            Version = 4;
-            changed = true;
-        }
-
         if (Version < 5)
         {
-            // New in 0.9.0.1. This touches animation state before hiding, so keep it
-            // opt-in for existing users until it has had wider GPose testing.
+            // Existing users keep emote-VFX scrubbing opt-in.
             ClearEmoteVfxOnIsolation = false;
             Version = 5;
             changed = true;
         }
 
-        if (Version < 6)
+        if (Version < 7)
         {
-            // 0.9.0.3 shelves linked accessory/mount preservation and returns public imports
-            // to the stable legacy GPose event path. Keep the old fields for config safety.
-            Version = 6;
+            FavoritePosePaths ??= new List<string>();
+            RecentPosePaths ??= new List<string>();
+            Version = 7;
             changed = true;
         }
 
-        // Public safety clamp: experimental/dev configs may have a higher schema version
-        // with linked-child diagnostics enabled. This release intentionally disables them.
-        if (HandleLinkedFashionAccessories
-            || UseNativeCompanionCloneForLinkedAccessories
-            || CloneLinkedFashionAccessories
-            || AllowExperimentalAccessoryBindPatch
-            || EnableAccessoryDiagnostics
-            || Version > 6)
+        if (Version < 8)
         {
-            HandleLinkedFashionAccessories = false;
-            UseNativeCompanionCloneForLinkedAccessories = false;
-            CloneLinkedFashionAccessories = false;
-            AllowExperimentalAccessoryBindPatch = false;
-            EnableAccessoryDiagnostics = false;
-            Version = 6;
+            Version = 8;
+            changed = true;
+        }
+
+        if (Version != 8)
+        {
+            Version = 8;
             changed = true;
         }
 
@@ -150,4 +143,23 @@ public class Configuration : IPluginConfiguration
     {
         Plugin.PluginInterface.SavePluginConfig(this);
     }
+}
+
+
+/// <summary>Persisted fail-safe baseline for Resolution Manager recovery after an interrupted session.</summary>
+[Serializable]
+public sealed class ResolutionRecoveryState
+{
+    public int RenderWidth { get; set; }
+    public int RenderHeight { get; set; }
+    public int WindowWidth { get; set; }
+    public int WindowHeight { get; set; }
+    public int DisplayMode { get; set; } = -1;
+    public string MonitorDeviceName { get; set; } = string.Empty;
+    public int DesktopWidth { get; set; }
+    public int DesktopHeight { get; set; }
+    public uint RefreshRate { get; set; }
+    public uint BitsPerPixel { get; set; }
+    /// <summary>Legacy persisted session-path field retained for interrupted-dev-build recovery compatibility.</summary>
+    public int CapturePath { get; set; }
 }

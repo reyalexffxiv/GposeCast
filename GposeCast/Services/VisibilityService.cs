@@ -8,7 +8,7 @@ using NativeCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character
 namespace GposeCast.Services;
 
 /// <summary>
-/// Applies local actor visibility changes for hide tests and picked-group isolation.
+/// Applies local actor visibility changes for manual hides and picked-group isolation.
 /// </summary>
 /// <remarks>
 /// Visibility is implemented by changing native Character.Alpha. This is local to the
@@ -27,7 +27,6 @@ public sealed class VisibilityService
     private readonly Dictionary<ActorKey, PendingScrubHide> pendingScrubHides = new();
     private readonly HashSet<ActorKey> sustainedEmoteVfxScrubs = new();
     private int sustainedEmoteVfxScrubCursor;
-    private readonly HashSet<ActorKey> protectedFashionAccessories = new();
 
     /// <summary>Creates a visibility service backed by the scanner for live actor lookup.</summary>
     public VisibilityService(ActorScannerService actorScanner, Configuration configuration)
@@ -39,9 +38,6 @@ public sealed class VisibilityService
     /// <summary>Number of actors currently tracked as hidden by this plugin.</summary>
     public int HiddenCount => hiddenActors.Count;
 
-    /// <summary>Number of explicitly protected linked fashion accessories.</summary>
-    public int ProtectedFashionAccessoryCount => protectedFashionAccessories.Count;
-
     /// <summary>Whether the picked-group isolation rule is currently active.</summary>
     public bool IsIsolationActive { get; private set; }
 
@@ -49,56 +45,7 @@ public sealed class VisibilityService
     public bool IsHidden(ActorKey key) => hiddenActors.ContainsKey(key);
 
     /// <summary>Hides one actor manually from the compact actor table.</summary>
-    public bool HideTest(ActorEntry actor) => Hide(actor, allowLocalPlayer: false, reason: "alpha-hide test");
-
-    /// <summary>
-    /// Hides the original overworld player and its original linked children after a
-    /// linked-child import. The imported GPose actor/mount/accessory remain visible.
-    /// </summary>
-    public int HideImportedSourceDuplicate(ActorEntry sourceActor, IEnumerable<ActorEntry> linkedAccessories, string reason)
-    {
-        var hidden = 0;
-
-        if (sourceActor.IsOverworldActor && Hide(sourceActor, allowLocalPlayer: false, reason: reason))
-            hidden++;
-
-        foreach (var accessory in linkedAccessories)
-        {
-            if (!IsLinkedCompanionActor(accessory))
-                continue;
-
-            if (Hide(accessory, allowLocalPlayer: false, reason: $"{reason} linked child", allowLinkedCompanion: true))
-                hidden++;
-        }
-
-        if (hidden > 0)
-            Plugin.Log.Information($"Gpose Cast: hid {hidden} original overworld actor/linked-child duplicate(s) after linked-child import.");
-
-        return hidden;
-    }
-
-    /// <summary>Explicitly protects linked fashion accessories discovered before import.</summary>
-    public void ProtectFashionAccessories(IEnumerable<ActorEntry> accessories, string reason)
-    {
-        var added = 0;
-        foreach (var accessory in accessories)
-        {
-            if (!accessory.IsFashionAccessory)
-                continue;
-
-            if (protectedFashionAccessories.Add(accessory.Key))
-            {
-                added++;
-                Plugin.Log.Information($"Gpose Cast: protected linked fashion accessory {FormatAccessoryDebug(accessory)} ({reason}).");
-            }
-
-            if (IsIsolationActive && IsHidden(accessory.Key))
-                Restore(accessory.Key);
-        }
-
-        if (added > 0)
-            Plugin.Log.Information($"Gpose Cast: protected {added} linked fashion accessory actor(s) from isolation hide.");
-    }
+    public bool HideActor(ActorEntry actor) => Hide(actor, allowLocalPlayer: false, reason: "manual hide");
 
     /// <summary>Starts isolation and immediately enforces it once.</summary>
     public void StartIsolation(IReadOnlyCollection<ActorEntry> visibleActors, IReadOnlyCollection<ActorEntry> pickedActors)
@@ -121,7 +68,6 @@ public sealed class VisibilityService
         sustainedEmoteVfxScrubs.Clear();
         sustainedEmoteVfxScrubCursor = 0;
         RestoreAll();
-        protectedFashionAccessories.Clear();
     }
 
     /// <summary>
@@ -144,9 +90,6 @@ public sealed class VisibilityService
             .Select(actor => actor.DisplayName)
             .Where(name => !string.IsNullOrWhiteSpace(name) && name != "<unnamed>")
             .ToHashSet(StringComparer.Ordinal);
-        var pickedFashionAccessories = configuration.HandleLinkedFashionAccessories
-            ? FindPickedLinkedCompanionActors(visibleActors, picked)
-            : new HashSet<ActorKey>();
         var localPlayerKeys = visibleActors
             .Where(actor => actor.IsLocalPlayer)
             .Select(actor => actor.Key)
@@ -159,16 +102,12 @@ public sealed class VisibilityService
             var samePickedPlayerName = actor.IsPlayerCharacter
                 && pickedNames.Contains(actor.DisplayName)
                 && (!pickedGposePlayerNames.Contains(actor.DisplayName) || actor.IsGposeActor || actor.IsLocalPlayer);
-            var linkedPickedFashionAccessory = IsLinkedCompanionActor(actor) && pickedFashionAccessories.Contains(actor.Key);
-            var explicitlyProtectedFashionAccessory = IsLinkedCompanionActor(actor) && protectedFashionAccessories.Contains(actor.Key);
             var linkedLocalPlayerChild = IsLinkedCompanionActor(actor)
                 && actor.ParentKey is { } localParentKey
                 && localPlayerKeys.Contains(localParentKey);
             var shouldStayVisible = actor.IsLocalPlayer
                 || linkedLocalPlayerChild
                 || samePickedPlayerName
-                || linkedPickedFashionAccessory
-                || explicitlyProtectedFashionAccessory
                 || pickedKeys.Any(key => key.Equals(actor.Key));
 
             if (shouldStayVisible)
@@ -261,134 +200,6 @@ public sealed class VisibilityService
             TryApplyEmoteVfxScrub(live);
             processed++;
         }
-    }
-
-    /// <summary>
-    /// Writes a focused post-isolation diagnostic dump around each picked actor. This is
-    /// intentionally separate from the scanner dump because it includes Gpose Cast's own
-    /// visibility decision, protection state, hidden tracking, and current native alpha.
-    /// </summary>
-    public void DumpIsolationDebug(IReadOnlyCollection<ActorEntry> anchors, IReadOnlyCollection<ActorEntry> pickedActors, string reason, float radius = ActorScannerService.DefaultNearbyDumpRadius)
-    {
-        if (anchors.Count == 0)
-        {
-            Plugin.Log.Information($"Gpose Cast: isolation dump '{reason}' skipped because there are no picked anchors.");
-            return;
-        }
-
-        var picked = pickedActors.ToList();
-        var pickedKeys = picked.Select(actor => actor.Key).ToList();
-        var pickedNames = picked
-            .Where(actor => actor.IsPlayerCharacter)
-            .Select(actor => actor.DisplayName)
-            .Where(name => !string.IsNullOrWhiteSpace(name) && name != "<unnamed>")
-            .ToHashSet(StringComparer.Ordinal);
-        var pickedGposePlayerNames = picked
-            .Where(actor => actor.IsPlayerCharacter && actor.IsGposeActor)
-            .Select(actor => actor.DisplayName)
-            .Where(name => !string.IsNullOrWhiteSpace(name) && name != "<unnamed>")
-            .ToHashSet(StringComparer.Ordinal);
-
-        var dumpedAnchors = new HashSet<ActorKey>();
-        foreach (var anchor in anchors)
-        {
-            var liveAnchor = actorScanner.FindAnyCurrent(anchor.Key, anchor.Name, anchor.ObjectKind) ?? anchor;
-            if (!dumpedAnchors.Add(liveAnchor.Key))
-                continue;
-
-            var nearby = actorScanner.ScanNearbyActors(liveAnchor, radius);
-            var pickedFashionAccessories = configuration.HandleLinkedFashionAccessories
-                ? FindPickedLinkedCompanionActors(nearby, picked)
-                : new HashSet<ActorKey>();
-            var fashionAccessories = nearby.Count(IsLinkedCompanionActor);
-            var protectedAccessories = nearby.Count(actor => IsLinkedCompanionActor(actor) && protectedFashionAccessories.Contains(actor.Key));
-            var hiddenNearby = nearby.Count(actor => IsHidden(actor.Key));
-
-            Plugin.Log.Information($"Gpose Cast: isolation dump '{reason}' around {FormatActorDebug(liveAnchor)} radius={radius:F1}m count={nearby.Count} fashionAccessories={fashionAccessories} protectedAccessories={protectedAccessories} hiddenTracked={hiddenNearby}.");
-
-            foreach (var actor in nearby)
-            {
-                var exactPickedKey = pickedKeys.Any(key => key.Equals(actor.Key));
-                var samePickedPlayerName = actor.IsPlayerCharacter
-                    && pickedNames.Contains(actor.DisplayName)
-                    && (!pickedGposePlayerNames.Contains(actor.DisplayName) || actor.IsGposeActor || actor.IsLocalPlayer);
-                var linkedPickedFashionAccessory = IsLinkedCompanionActor(actor) && pickedFashionAccessories.Contains(actor.Key);
-                var explicitlyProtectedFashionAccessory = IsLinkedCompanionActor(actor) && protectedFashionAccessories.Contains(actor.Key);
-                var shouldStayVisible = actor.IsLocalPlayer
-                    || samePickedPlayerName
-                    || linkedPickedFashionAccessory
-                    || explicitlyProtectedFashionAccessory
-                    || exactPickedKey;
-
-                Plugin.Log.Information(
-                    "Gpose Cast isolation dump: "
-                    + $"Name=\"{actor.DisplayName}\" | "
-                    + $"Kind={actor.ObjectKind} | "
-                    + $"SubKind=0x{actor.SubKind:X2} | "
-                    + $"ObjectIndex={actor.Key.ObjectIndex} | "
-                    + $"GameObjectId=0x{actor.Key.GameObjectId:X} | "
-                    + $"EntityId=0x{actor.Key.EntityId:X8} | "
-                    + $"Address={FormatAddress(actor.Address)} | "
-                    + $"Distance={actor.Distance:F2}m | "
-                    + $"IsGposeActor={actor.IsGposeActor} | "
-                    + $"IsOverworldActor={actor.IsOverworldActor} | "
-                    + $"IsFashionAccessory={actor.IsFashionAccessory} | "
-                    + $"CanNativeAlphaHide={actor.CanNativeAlphaHide} | "
-                    + $"ParentName=\"{actor.ParentName}\" | "
-                    + $"ParentKey={FormatParentKey(actor)} | "
-                    + $"IsHidden={IsHidden(actor.Key)} | "
-                    + $"IsProtected={explicitlyProtectedFashionAccessory} | "
-                    + $"ShouldStayVisible={shouldStayVisible} | "
-                    + $"KeepReason={BuildKeepReason(actor, exactPickedKey, samePickedPlayerName, linkedPickedFashionAccessory, explicitlyProtectedFashionAccessory)} | "
-                    + $"Alpha={ReadAlphaDebug(actor)}");
-            }
-        }
-    }
-
-    /// <summary>
-    /// Finds native child actors that should stay visible because they are attached to a
-    /// picked player. FFXIV exposes umbrellas, mounts, and some companions as separate
-    /// actors, so exact actor-key matching alone would hide them during isolation.
-    /// </summary>
-    private static HashSet<ActorKey> FindPickedLinkedCompanionActors(IReadOnlyCollection<ActorEntry> visibleActors, IReadOnlyCollection<ActorEntry> pickedActors)
-    {
-        var pickedPlayers = pickedActors
-            .Where(actor => actor.IsPlayerCharacter)
-            .ToList();
-
-        if (pickedPlayers.Count == 0)
-            return new HashSet<ActorKey>();
-
-        // When the picked player is an overworld actor, preserve its overworld accessory by name.
-        // When the picked player is a GPose clone, only preserve accessories whose parent key is
-        // the GPose clone. This prevents the original world umbrella/wing from surviving isolation.
-        var pickedWorldNames = pickedPlayers
-            .Where(actor => !actor.IsGposeActor)
-            .Select(actor => actor.DisplayName)
-            .Where(name => !string.IsNullOrWhiteSpace(name) && name != "<unnamed>")
-            .ToHashSet(StringComparer.Ordinal);
-        var pickedKeys = pickedPlayers
-            .Select(actor => actor.Key)
-            .ToHashSet();
-
-        var protectedAccessories = new HashSet<ActorKey>();
-
-        foreach (var accessory in visibleActors.Where(actor => IsLinkedCompanionActor(actor) && actor.CanNativeAlphaHide))
-        {
-            // FFXIVClientStructs exposes a parent-character link for ornaments. Use only
-            // confirmed parent/name links here. The old proximity fallback preserved unrelated
-            // umbrellas/wings when other players stood near the picked actor.
-            if (accessory.ParentKey is { } parentKey && pickedKeys.Contains(parentKey))
-            {
-                protectedAccessories.Add(accessory.Key);
-                continue;
-            }
-
-            if (!string.IsNullOrWhiteSpace(accessory.ParentName) && pickedWorldNames.Contains(accessory.ParentName))
-                protectedAccessories.Add(accessory.Key);
-        }
-
-        return protectedAccessories;
     }
 
     /// <summary>Applies alpha hide to a live actor and stores the original alpha.</summary>
@@ -594,73 +405,6 @@ public sealed class VisibilityService
             Restore(key);
 
         hiddenActors.Clear();
-    }
-
-    /// <summary>Builds a compact reason string for post-isolation diagnostics.</summary>
-    private static string BuildKeepReason(ActorEntry actor, bool exactPickedKey, bool samePickedPlayerName, bool linkedPickedFashionAccessory, bool explicitlyProtectedFashionAccessory)
-    {
-        var reasons = new List<string>();
-        if (actor.IsLocalPlayer)
-            reasons.Add("local-player");
-        if (exactPickedKey)
-            reasons.Add("picked-key");
-        if (samePickedPlayerName)
-            reasons.Add("picked-player-name");
-        if (linkedPickedFashionAccessory)
-            reasons.Add("linked-fashion-accessory");
-        if (explicitlyProtectedFashionAccessory)
-            reasons.Add("explicitly-protected-fashion-accessory");
-
-        return reasons.Count == 0 ? "hide-candidate" : string.Join("+", reasons);
-    }
-
-    /// <summary>Formats one actor for compact dev logs.</summary>
-    private static string FormatActorDebug(ActorEntry actor)
-    {
-        return $"{actor.DisplayName} [Kind={actor.ObjectKind}, Index={actor.Key.ObjectIndex}, GameObjectId=0x{actor.Key.GameObjectId:X}, EntityId=0x{actor.Key.EntityId:X8}, Address={FormatAddress(actor.Address)}]";
-    }
-
-    /// <summary>Formats a nullable parent key for diagnostic logs.</summary>
-    private static string FormatParentKey(ActorEntry actor)
-    {
-        return actor.ParentKey is { } parentKey ? parentKey.DebugText : "<none>";
-    }
-
-    /// <summary>Formats native pointers for diagnostic logs.</summary>
-    private static string FormatAddress(nint address)
-    {
-        return address == nint.Zero ? "0x0" : $"0x{address.ToInt64():X}";
-    }
-
-    /// <summary>Reads current Character.Alpha for diagnostics without changing it.</summary>
-    private static string ReadAlphaDebug(ActorEntry actor)
-    {
-        if (!actor.CanNativeAlphaHide || actor.Address == nint.Zero)
-            return "<n/a>";
-
-        try
-        {
-            unsafe
-            {
-                var native = (NativeCharacter*)actor.Address;
-                return native == null ? "<null>" : native->Alpha.ToString("F3");
-            }
-        }
-        catch (Exception ex)
-        {
-            Plugin.Log.Verbose(ex, $"Gpose Cast: failed to read alpha for {actor.DisplayName} during isolation dump.");
-            return "<error>";
-        }
-    }
-
-    /// <summary>Formats an explicitly protected accessory for diagnostics.</summary>
-    private static string FormatAccessoryDebug(ActorEntry accessory)
-    {
-        var parent = string.IsNullOrWhiteSpace(accessory.ParentName)
-            ? "<none>"
-            : accessory.ParentName;
-
-        return $"{accessory.DisplayName} [Kind={accessory.ObjectKind}, SubKind=0x{accessory.SubKind:X2}, Index={accessory.Key.ObjectIndex}, GameObjectId=0x{accessory.Key.GameObjectId:X}, EntityId=0x{accessory.Key.EntityId:X8}, Parent=\"{parent}\"]";
     }
 
     /// <summary>Original alpha state for one hidden actor.</summary>

@@ -1,13 +1,14 @@
 {
   "Author": "reyalexffxiv",
   "Name": "Gpose Cast",
-  "Punchline": "Build a picked actor group for GPose screenshots.",
-  "Description": "A compact GPose casting tool. Search visible actors, import overworld players into GPose for Brio/Ktisis, build a picked group, and hide everyone else locally for cleaner screenshots.",
+  "Punchline": "Build a GPose cast, preview poses privately, and capture at high resolution.",
+  "Description": "GPose workflow tools for actor picking and isolation, overworld player import, private 3D pose preview with explicit Brio apply, and temporary high-resolution capture.",
   "ApplicableVersion": "any",
   "Tags": [
     "gpose",
     "screenshots",
-    "actors",
+    "poses",
     "photography"
-  ]
+  ],
+  "RepoUrl": "https://github.com/reyalexffxiv/GposeCast"
 }

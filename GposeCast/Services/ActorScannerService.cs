@@ -33,9 +33,6 @@ public sealed class ActorScannerService
     /// <summary>Upper range used by Brio/Ktisis-style GPose actor scans.</summary>
     private const ushort GPoseEnd = 439;
 
-    /// <summary>Default radius used by the nearby-actor diagnostic dump.</summary>
-    public const float DefaultNearbyDumpRadius = 12.0f;
-
     private readonly IObjectTable objectTable;
     private readonly IClientState clientState;
 
@@ -150,6 +147,29 @@ public sealed class ActorScannerService
     }
 
     /// <summary>
+    /// Finds exact-name overworld player entries without the normal GPose clone substitution.
+    /// Used to associate a native GPose clone with its live overworld source.
+    /// </summary>
+    public IReadOnlyList<ActorEntry> FindExactNameOverworldPlayers(string actorName)
+    {
+        if (string.IsNullOrWhiteSpace(actorName))
+            return [];
+
+        var localPlayer = objectTable.LocalPlayer;
+        var localPosition = localPlayer?.Position ?? Vector3.Zero;
+        var localKey = localPlayer is null ? default : ActorKey.From(localPlayer);
+
+        return objectTable
+            .Where(IsUsableObject)
+            .Where(IsOverworldActor)
+            .Where(IsPlayer)
+            .Where(actor => string.Equals(actor.Name.ToString(), actorName, StringComparison.Ordinal))
+            .Select(actor => ToEntry(actor, localPosition, localPlayer is not null && localKey.Matches(actor)))
+            .OrderBy(actor => actor.Key.ObjectIndex)
+            .ToList();
+    }
+
+    /// <summary>
     /// Finds the local player's current actor entry.
     /// </summary>
     public ActorEntry? FindLocalPlayer()
@@ -220,94 +240,33 @@ public sealed class ActorScannerService
     }
 
     /// <summary>
-    /// Scans all currently loaded objects near the provided anchor. Distances are measured
-    /// from the anchor actor instead of from the local player.
+    /// Resolves a picked cast entry to the live actor that pose tools should manipulate. In GPose,
+    /// an overworld-side row is upgraded to its matching GPose clone when one exists.
     /// </summary>
-    public IReadOnlyList<ActorEntry> ScanNearbyActors(ActorEntry anchor, float radius = DefaultNearbyDumpRadius)
+    public ActorEntry? ResolvePoseActor(ActorEntry pickedActor)
     {
-        var liveAnchor = FindAnyCurrent(anchor.Key, anchor.Name, anchor.ObjectKind) ?? anchor;
-        var localPlayer = objectTable.LocalPlayer;
-        var localKey = localPlayer is null ? default : ActorKey.From(localPlayer);
-        var radiusSquared = radius * radius;
-
-        return objectTable
-            .Where(IsUsableObject)
-            .Select(actor => ToEntry(actor, liveAnchor.Position, localPlayer is not null && localKey.Matches(actor)))
-            .Where(entry => Vector3.DistanceSquared(liveAnchor.Position, entry.Position) <= radiusSquared)
-            .OrderBy(entry => entry.Distance)
-            .ThenBy(entry => entry.Key.ObjectIndex)
-            .ToList();
+        // Keep identity strict here. In a crowded venue there may be same-name players, so a stale
+        // picked row should disappear from the pose picker rather than being rebound by name alone.
+        var live = FindGameObject(pickedActor.Key, pickedActor.Name, pickedActor.ObjectKind);
+        return live is null ? null : FromGameObject(live);
     }
 
     /// <summary>
-    /// Finds fashion accessories that are linked to the supplied player through the native
-    /// parent-character relationship. A proximity fallback can be enabled for diagnostics,
-    /// but real import decisions keep this disabled.
+    /// Finds the live Dalamud game-object wrapper for a previously captured actor identity.
+    /// Pose IPC needs the wrapper itself rather than the compact <see cref="ActorEntry"/> view-model.
     /// </summary>
-    public IReadOnlyList<ActorEntry> FindLinkedFashionAccessories(ActorEntry owner, float radius = DefaultNearbyDumpRadius, bool allowProximityFallback = false)
+    public IGameObject? FindGameObject(ActorKey key, string expectedName, ObjectKind expectedKind)
     {
-        return FindLinkedOwnedCompanions(owner, radius, allowProximityFallback)
-            .Where(actor => actor.IsFashionAccessory)
-            .ToList();
-    }
-
-    /// <summary>
-    /// Finds native child actors owned by a player, including ornaments/fashion accessories,
-    /// mounts, minions, and companion-like objects. Mounted actors use the mount as the
-    /// movable root in Brio, so Gpose Cast must hide/protect that child just like umbrellas.
-    /// </summary>
-    public IReadOnlyList<ActorEntry> FindLinkedOwnedCompanions(ActorEntry owner, float radius = DefaultNearbyDumpRadius, bool allowProximityFallback = false)
-    {
-        var liveOwner = FindAnyCurrent(owner.Key, owner.Name, owner.ObjectKind) ?? owner;
-        var ownerName = liveOwner.DisplayName;
-
-        return ScanNearbyActors(liveOwner, radius)
-            .Where(actor => IsOwnedCompanionCandidate(actor) && actor.CanNativeAlphaHide)
-            .Where(actor => IsLinkedToOwner(actor, liveOwner, ownerName, allowProximityFallback))
-            .OrderBy(actor => actor.Distance)
-            .ThenBy(actor => actor.Key.ObjectIndex)
-            .ToList();
-    }
-
-    /// <summary>
-    /// Writes a diagnostic nearby object-table dump to /xllog. This is intentionally verbose
-    /// so umbrella/parasol and modded flag actors can be identified from real client data.
-    /// </summary>
-    public void DumpNearbyActors(ActorEntry anchor, float radius = DefaultNearbyDumpRadius, string reason = "manual")
-    {
-        var liveAnchor = FindAnyCurrent(anchor.Key, anchor.Name, anchor.ObjectKind) ?? anchor;
-        var nearby = ScanNearbyActors(liveAnchor, radius);
-        var linkedAccessories = FindLinkedFashionAccessories(liveAnchor, radius, allowProximityFallback: false);
-        var linkedOwnedCompanions = FindLinkedOwnedCompanions(liveAnchor, radius, allowProximityFallback: false);
-
-        Plugin.Log.Information($"Gpose Cast: nearby actor dump '{reason}' around {FormatActorDebug(liveAnchor)} radius={radius:F1}m count={nearby.Count} linkedFashionAccessories={linkedAccessories.Count} linkedOwnedCompanions={linkedOwnedCompanions.Count}.");
-
-        foreach (var actor in nearby)
+        foreach (var actor in objectTable)
         {
-            Plugin.Log.Information(
-                "Gpose Cast dump: "
-                + $"Name=\"{actor.DisplayName}\" | "
-                + $"Kind={actor.ObjectKind} | "
-                + $"SubKind=0x{actor.SubKind:X2} | "
-                + $"ObjectIndex={actor.Key.ObjectIndex} | "
-                + $"GameObjectId=0x{actor.Key.GameObjectId:X} | "
-                + $"EntityId=0x{actor.Key.EntityId:X8} | "
-                + $"Address={FormatAddress(actor.Address)} | "
-                + $"Distance={actor.Distance:F2}m | "
-                + $"IsICharacter={actor.IsICharacter} | "
-                + $"IsGposeActor={actor.IsGposeActor} | "
-                + $"IsOverworldActor={actor.IsOverworldActor} | "
-                + $"CanNativeAlphaHide={actor.CanNativeAlphaHide} | "
-                + $"IsFashionAccessory={actor.IsFashionAccessory} | "
-                + $"ParentName=\"{actor.ParentName}\" | "
-                + $"ParentKey={FormatParentKey(actor)} | "
-                + $"ParentAddress={FormatAddress(actor.ParentAddress)}");
+            if (!IsUsableObject(actor) || !key.Matches(actor, expectedName, expectedKind))
+                continue;
+
+            return actor;
         }
+
+        return null;
     }
-
-
-    // The earlier pre-release deep native-memory dump lived here. It was intentionally removed
-    // before 0.9.0.0 because release diagnostics should avoid broad raw pointer reads.
 
     /// <summary>
     /// Checks whether the object wrapper is valid enough to read safely.
@@ -462,31 +421,6 @@ public sealed class ActorScannerService
     }
 
     /// <summary>
-    /// Returns true when a fashion accessory has a native parent link to the owner. When
-    /// explicitly requested, falls back to the nearby scan distance already applied upstream.
-    /// </summary>
-    private static bool IsLinkedToOwner(ActorEntry accessory, ActorEntry owner, string ownerName, bool allowProximityFallback)
-    {
-        if (!IsOwnedCompanionCandidate(accessory))
-            return false;
-
-        if (accessory.ParentKey is { } parentKey && parentKey.Equals(owner.Key))
-            return true;
-
-        if (!string.IsNullOrWhiteSpace(accessory.ParentName)
-            && !string.IsNullOrWhiteSpace(ownerName)
-            && accessory.ParentName.Equals(ownerName, StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        return allowProximityFallback;
-    }
-
-    /// <summary>True for native child actors that should follow a player import as one cast unit.</summary>
-    private static bool IsOwnedCompanionCandidate(ActorEntry actor) => actor.IsFashionAccessory || actor.IsCompanionLike;
-
-    /// <summary>
     /// Resolves the native parent character for mounts, minions, and ornaments when the
     /// client exposes one. Generic objects are ignored.
     /// </summary>
@@ -520,24 +454,6 @@ public sealed class ActorScannerService
         }
 
         return null;
-    }
-
-    /// <summary>Formats one actor for compact diagnostic logs.</summary>
-    private static string FormatActorDebug(ActorEntry actor)
-    {
-        return $"{actor.DisplayName} [Kind={actor.ObjectKind}, Index={actor.Key.ObjectIndex}, GameObjectId=0x{actor.Key.GameObjectId:X}, EntityId=0x{actor.Key.EntityId:X8}, Address={FormatAddress(actor.Address)}]";
-    }
-
-    /// <summary>Formats a nullable parent key for diagnostic logs.</summary>
-    private static string FormatParentKey(ActorEntry actor)
-    {
-        return actor.ParentKey is { } parentKey ? parentKey.DebugText : "<none>";
-    }
-
-    /// <summary>Formats native pointers for diagnostic logs.</summary>
-    private static string FormatAddress(nint address)
-    {
-        return address == nint.Zero ? "0x0" : $"0x{address.ToInt64():X}";
     }
 
     /// <summary>

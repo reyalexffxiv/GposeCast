@@ -65,7 +65,7 @@ public readonly record struct ActorKey(ulong GameObjectId, uint EntityId, ushort
     }
 
     /// <summary>
-    /// Small diagnostic label for logs and debug tooltips.
+    /// Compact identity label for logs and tooltips.
     /// </summary>
     public string DebugText => $"OID:{GameObjectId:X} / EID:{EntityId:X8} / IDX:{ObjectIndex}";
 }

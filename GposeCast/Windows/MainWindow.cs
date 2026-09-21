@@ -10,7 +10,6 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Windowing;
 using GposeCast.Models;
-using GposeCast.Services;
 
 namespace GposeCast.Windows;
 
@@ -19,7 +18,7 @@ namespace GposeCast.Windows;
 /// </summary>
 /// <remarks>
 /// The UI is intentionally narrow because GPose screen space is valuable. The actor
-/// table uses tiny action buttons and short badges instead of wide diagnostic columns.
+/// table uses tiny action buttons and short badges instead of wide detail columns.
 /// </remarks>
 public sealed class MainWindow : Window, IDisposable
 {
@@ -27,6 +26,10 @@ public sealed class MainWindow : Window, IDisposable
 
     private readonly Plugin plugin;
     private readonly ISharedImmediateTexture? mascotTexture;
+    private readonly PoseBrowserTab poseBrowserTab;
+
+    /// <summary>True when the Poses tab was the active tab on the latest UI draw.</summary>
+    public bool IsPoseTabActive { get; private set; }
     private string searchText = string.Empty;
     private bool playersOnly;
     private bool includeUnnamed;
@@ -44,6 +47,7 @@ public sealed class MainWindow : Window, IDisposable
 
         this.plugin = plugin;
         mascotTexture = LoadMascotTexture();
+        poseBrowserTab = new PoseBrowserTab(plugin.PoseCatalog, plugin.PoseLibraryState, plugin.PosePreview, plugin.PoseViewport, plugin.CastGroup, plugin.ActorScanner);
         playersOnly = plugin.Configuration.PlayersOnly;
         includeUnnamed = plugin.Configuration.IncludeUnnamed;
 
@@ -55,13 +59,13 @@ public sealed class MainWindow : Window, IDisposable
             Click = _ => plugin.ToggleConfigUi(),
         });
 
-        plugin.GposeImport.ImportCompleted += OnImportCompleted;
+        plugin.CastApplication.ActorSelectionRequested += OnCastActorSelected;
     }
 
     /// <summary>Unsubscribes window event handlers.</summary>
     public void Dispose()
     {
-        plugin.GposeImport.ImportCompleted -= OnImportCompleted;
+        plugin.CastApplication.ActorSelectionRequested -= OnCastActorSelected;
         if (mascotTexture is IDisposable disposable)
             disposable.Dispose();
     }
@@ -69,8 +73,37 @@ public sealed class MainWindow : Window, IDisposable
     /// <inheritdoc />
     public override void Draw()
     {
-        DrawCompactHeader();
+        var poseTabActive = false;
 
+        if (ImGui.BeginTabBar("##GposeCastMainTabs"))
+        {
+            if (ImGui.BeginTabItem("Cast"))
+            {
+                DrawCastTab();
+                ImGui.EndTabItem();
+            }
+
+            if (ImGui.BeginTabItem("Poses"))
+            {
+                poseTabActive = true;
+                poseBrowserTab.Draw();
+                ImGui.EndTabItem();
+            }
+
+            ImGui.EndTabBar();
+        }
+
+        // Pose browsing now modifies only GPose Cast's private CharaView actor. Leaving this tab
+        // simply lets the viewport release its render slot; no world actor needs restoration.
+        IsPoseTabActive = poseTabActive;
+
+        poseBrowserTab.DrawDialogs();
+    }
+
+    /// <summary>Draws the original actor-casting workflow inside its own tab.</summary>
+    private void DrawCastTab()
+    {
+        DrawCompactHeader();
         DrawToolbar();
         DrawFilters();
 
@@ -84,7 +117,6 @@ public sealed class MainWindow : Window, IDisposable
         ImGui.Spacing();
         DrawActorTable(actors);
     }
-
 
     /// <summary>Loads the small decorative camera peepo from embedded resources.</summary>
     private static ISharedImmediateTexture? LoadMascotTexture()
@@ -141,12 +173,8 @@ public sealed class MainWindow : Window, IDisposable
         if (!plugin.Visibility.IsIsolationActive)
             return;
 
-        var protectedSuffix = plugin.Visibility.ProtectedFashionAccessoryCount > 0
-            ? $", {plugin.Visibility.ProtectedFashionAccessoryCount} linked accessory protected"
-            : string.Empty;
-
         ImGui.TextColored(new Vector4(1f, 0.8f, 0.35f, 1f),
-            $"Isolation ON: {plugin.Visibility.HiddenCount} hidden, {plugin.CastGroup.PickedActors.Count} visible{protectedSuffix}");
+            $"Isolation ON: {plugin.Visibility.HiddenCount} hidden, {plugin.CastGroup.PickedActors.Count} visible");
     }
 
     /// <summary>Draws the compact top-row action buttons.</summary>
@@ -161,41 +189,24 @@ public sealed class MainWindow : Window, IDisposable
             AddCurrentTarget();
         DrawTooltip("Add your current GPose/world target");
 
-        if (plugin.Configuration.EnableAccessoryDiagnostics)
-        {
-            ImGui.SameLine();
-            if (DrawToolbarButton("Dump", ButtonTone.Neutral))
-                DumpSelectedOrTargetNearbyActors();
-            DrawTooltip("Dump nearby object-table actors for the selected row, target, or self to /xllog");
-
-            ImGui.SameLine();
-            using (ImRaii.Disabled(plugin.CastGroup.PickedActors.Count == 0))
-            {
-                if (DrawToolbarButton("State", ButtonTone.Neutral))
-                    DumpIsolationState("manual UI state dump");
-            }
-            DrawTooltip("Dump Gpose Cast visibility state for picked actors, including protected ornaments, hidden state, keep reason, and alpha");
-
-        }
-
         ImGui.SameLine();
         using (ImRaii.Disabled(plugin.CastGroup.PickedActors.Count == 0))
         {
             if (DrawToolbarButton("Clear", ButtonTone.Warning))
-                RestoreSourcesDestroyImportedClonesAndClear("manual clear");
+                RestoreSourcesAndClear();
         }
-        DrawTooltip("Restore hidden actors, remove imported temporary actors, and clear the picked group");
+        DrawTooltip("Restore hidden actors and clear the picked group");
 
         ImGui.SameLine();
         DrawIsolationButton();
 
         ImGui.SameLine();
-        using (ImRaii.Disabled(plugin.Visibility.HiddenCount == 0 && plugin.GposeImport.ImportedCloneCount == 0))
+        using (ImRaii.Disabled(plugin.Visibility.HiddenCount == 0))
         {
             if (DrawToolbarButton("Restore", ButtonTone.Restore))
-                RestoreSourcesDestroyImportedClonesAndClear("manual restore");
+                RestoreSourcesAndClear();
         }
-        DrawTooltip("Restore hidden actors and remove imported temporary actors");
+        DrawTooltip("Restore hidden actors");
     }
 
     /// <summary>Small color set used by the compact toolbar buttons.</summary>
@@ -243,18 +254,7 @@ public sealed class MainWindow : Window, IDisposable
             if (!DrawToolbarButton(buttonText, tone))
                 return;
 
-            if (plugin.Visibility.IsIsolationActive)
-            {
-                plugin.Visibility.StopIsolation();
-                return;
-            }
-
-            var isolationCandidates = plugin.ActorScanner.ScanIsolationCandidates(plugin.Configuration.HideNpcs, plugin.Configuration.HideMinionsAndPets, plugin.Configuration.AllowExperimentalNonPlayerHiding);
-            if (plugin.Configuration.EnableAccessoryDiagnostics)
-                Plugin.Log.Information($"Gpose Cast: isolation requested with {plugin.CastGroup.PickedActors.Count} picked actor(s) and {isolationCandidates.Count} candidate actor(s).");
-            plugin.Visibility.StartIsolation(isolationCandidates, plugin.CastGroup.PickedActors);
-            if (plugin.Visibility.IsIsolationActive && plugin.Configuration.EnableAccessoryDiagnostics)
-                DumpIsolationState("after isolation start");
+            plugin.CastApplication.ToggleIsolation();
         }
 
         DrawTooltip(plugin.Visibility.IsIsolationActive
@@ -444,7 +444,7 @@ public sealed class MainWindow : Window, IDisposable
                 if (alreadyHidden)
                     plugin.Visibility.Restore(actor.Key);
                 else
-                    plugin.Visibility.HideTest(actor);
+                    plugin.Visibility.HideActor(actor);
 
                 selectedActorKey = actor.Key;
             }
@@ -483,7 +483,7 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    /// <summary>Shows actor source/type diagnostics as a tooltip instead of cluttering the row.</summary>
+    /// <summary>Shows actor source/type details as a tooltip instead of cluttering the row.</summary>
     private static void DrawSourceTooltip(ActorEntry actor)
     {
         if (!ImGui.IsItemHovered())
@@ -533,61 +533,6 @@ public sealed class MainWindow : Window, IDisposable
             DrawTooltip("Actor is visible but not targetable");
     }
 
-    /// <summary>Dumps nearby actors around the selected row, current target, or self.</summary>
-    private void DumpSelectedOrTargetNearbyActors()
-    {
-        var anchor = ResolveSelectedActorForDump();
-        if (anchor is null)
-        {
-            Plugin.Log.Warning("Gpose Cast: no actor found for nearby dump.");
-            return;
-        }
-
-        plugin.ActorScanner.DumpNearbyActors(anchor, ActorScannerService.DefaultNearbyDumpRadius, "manual UI dump");
-
-        if (plugin.CastGroup.PickedActors.Count > 0)
-            DumpIsolationState("manual UI dump visibility state");
-    }
-
-    /// <summary>Dumps Gpose Cast's current visibility decision state around picked actors.</summary>
-    private void DumpIsolationState(string reason)
-    {
-        if (plugin.CastGroup.PickedActors.Count > 0)
-        {
-            plugin.Visibility.DumpIsolationDebug(plugin.CastGroup.PickedActors, plugin.CastGroup.PickedActors, reason);
-            return;
-        }
-
-        var anchor = ResolveSelectedActorForDump();
-        if (anchor is null)
-        {
-            Plugin.Log.Warning($"Gpose Cast: isolation state dump '{reason}' skipped because no actor could be resolved.");
-            return;
-        }
-
-        plugin.Visibility.DumpIsolationDebug(new[] { anchor }, new[] { anchor }, reason);
-    }
-
-    /// <summary>Resolves the best current anchor for the nearby actor dump.</summary>
-    private ActorEntry? ResolveSelectedActorForDump()
-    {
-        if (selectedActorKey is { } selected)
-        {
-            var selectedActor = plugin.ActorScanner.FindAnyCurrent(selected);
-            if (selectedActor is not null)
-                return selectedActor;
-        }
-
-        var target = plugin.GposeState.IsInGpose
-            ? Plugin.TargetManager.GPoseTarget ?? Plugin.TargetManager.Target
-            : Plugin.TargetManager.Target ?? Plugin.TargetManager.GPoseTarget;
-        var targetActor = plugin.ActorScanner.FromGameObject(target);
-        if (targetActor is not null)
-            return targetActor;
-
-        return plugin.ActorScanner.FindLocalPlayer();
-    }
-
     /// <summary>Adds the local player to the picked group.</summary>
     private void AddSelf()
     {
@@ -601,12 +546,10 @@ public sealed class MainWindow : Window, IDisposable
         AddActorToPicked(actor);
     }
 
-    /// <summary>Restores original hidden source actors, removes imported temporary actors, and clears stale picked entries.</summary>
-    private void RestoreSourcesDestroyImportedClonesAndClear(string reason)
+    /// <summary>Restores hidden actors and clears stale picked entries.</summary>
+    private void RestoreSourcesAndClear()
     {
-        plugin.Visibility.StopIsolation();
-        plugin.GposeImport.DestroyAllImportedClones(reason);
-        plugin.CastGroup.Clear();
+        plugin.CastApplication.RestoreSourcesAndClear();
         selectedActorKey = null;
     }
 
@@ -630,47 +573,13 @@ public sealed class MainWindow : Window, IDisposable
     /// <summary>Adds an actor and restores it if it was hidden by active isolation.</summary>
     private void AddActorToPicked(ActorEntry actor)
     {
-        plugin.CastGroup.Add(actor);
-        selectedActorKey = actor.Key;
-
-        if (plugin.Visibility.IsIsolationActive)
-            plugin.Visibility.Restore(actor.Key);
+        plugin.CastApplication.AddToPicked(actor);
     }
 
-    /// <summary>Handles import completion events from the import service.</summary>
-    private void OnImportCompleted(ActorEntry importedActor, ActorEntry sourceActor, bool addToPickedAfterImport, IReadOnlyList<ActorEntry> linkedFashionAccessories, bool linkedChildImportUsed)
+    /// <summary>Tracks the most recently picked or imported actor for presentation state.</summary>
+    private void OnCastActorSelected(ActorEntry actor)
     {
-        if (linkedChildImportUsed)
-        {
-            plugin.Visibility.HideImportedSourceDuplicate(sourceActor, linkedFashionAccessories, $"linked-child import of {importedActor.DisplayName}");
-        }
-        else if (linkedFashionAccessories.Count > 0)
-        {
-            plugin.Visibility.ProtectFashionAccessories(linkedFashionAccessories, $"import of {importedActor.DisplayName}");
-        }
-
-        if (plugin.Configuration.EnableAccessoryDiagnostics)
-        {
-            plugin.ActorScanner.DumpNearbyActors(importedActor, ActorScannerService.DefaultNearbyDumpRadius, "after remote player import");
-            var postImportPickedActors = plugin.CastGroup.PickedActors.ToList();
-            if (addToPickedAfterImport)
-                postImportPickedActors.Add(importedActor);
-
-            if (postImportPickedActors.Count > 0)
-                plugin.Visibility.DumpIsolationDebug(new[] { importedActor }, postImportPickedActors, "after remote player import visibility state");
-        }
-
-        selectedActorKey = importedActor.Key;
-        if (!addToPickedAfterImport)
-            return;
-
-        plugin.CastGroup.Add(importedActor);
-        if (plugin.Visibility.IsIsolationActive)
-        {
-            plugin.Visibility.Restore(importedActor.Key);
-            if (plugin.Configuration.EnableAccessoryDiagnostics)
-                DumpIsolationState("after import during active isolation");
-        }
+        selectedActorKey = actor.Key;
     }
 
     /// <summary>Draws a tooltip for the previous ImGui item when hovered.</summary>
