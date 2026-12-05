@@ -1,7 +1,7 @@
 using System;
 using Dalamud.Plugin;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
-using Penumbra.Api.Helpers;
+using Luna;
 using Penumbra.Api.IpcSubscribers;
 
 namespace GposeCast.Integrations.Penumbra.Events;
