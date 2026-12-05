@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Dalamud.Game.ClientState.Objects.Enums;
 using GposeCast.Models;
 using NativeCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
@@ -27,6 +28,7 @@ public sealed class VisibilityService
     private readonly Dictionary<ActorKey, PendingScrubHide> pendingScrubHides = new();
     private readonly HashSet<ActorKey> sustainedEmoteVfxScrubs = new();
     private int sustainedEmoteVfxScrubCursor;
+    private bool emoteVfxScrubUnavailable;
 
     /// <summary>Creates a visibility service backed by the scanner for live actor lookup.</summary>
     public VisibilityService(ActorScannerService actorScanner, Configuration configuration)
@@ -147,7 +149,8 @@ public sealed class VisibilityService
             }
 
             pendingScrubHides.Remove(key);
-            if (Hide(pending.Actor, pending.AllowLocalPlayer, pending.Reason, pending.AllowFashionAccessory, pending.AllowLinkedCompanion, skipEmoteVfxScrub: true))
+            if (Hide(pending.Actor, pending.AllowLocalPlayer, pending.Reason, pending.AllowFashionAccessory, pending.AllowLinkedCompanion, skipEmoteVfxScrub: true)
+                && !emoteVfxScrubUnavailable && IsIsolationActive && configuration.ClearEmoteVfxOnIsolation)
                 sustainedEmoteVfxScrubs.Add(key);
         }
     }
@@ -162,7 +165,7 @@ public sealed class VisibilityService
         if (sustainedEmoteVfxScrubs.Count == 0)
             return;
 
-        if (!IsIsolationActive || !configuration.ClearEmoteVfxOnIsolation)
+        if (emoteVfxScrubUnavailable || !IsIsolationActive || !configuration.ClearEmoteVfxOnIsolation)
         {
             sustainedEmoteVfxScrubs.Clear();
             sustainedEmoteVfxScrubCursor = 0;
@@ -198,6 +201,9 @@ public sealed class VisibilityService
             }
 
             TryApplyEmoteVfxScrub(live);
+            if (emoteVfxScrubUnavailable)
+                break;
+
             processed++;
         }
     }
@@ -275,7 +281,7 @@ public sealed class VisibilityService
         if (pendingScrubHides.ContainsKey(live.Key))
             return true;
 
-        if (!TryApplyEmoteVfxScrub(live))
+        if (emoteVfxScrubUnavailable || !TryApplyEmoteVfxScrub(live))
             return false;
 
         pendingScrubHides[live.Key] = new PendingScrubHide(
@@ -295,25 +301,34 @@ public sealed class VisibilityService
     /// to the server. The timeline id is the base-game Dance animation seen in Brio as
     /// "Dance / 700 emote/dance".
     /// </summary>
-    private static bool TryApplyEmoteVfxScrub(ActorEntry actor)
+    private bool TryApplyEmoteVfxScrub(ActorEntry actor)
     {
+        if (emoteVfxScrubUnavailable || actor.Address == nint.Zero)
+            return false;
+
         try
         {
-            unsafe
-            {
-                var native = (NativeCharacter*)actor.Address;
-                if (native == null)
-                    return false;
-
-                native->Timeline.PlayActionTimeline(DanceActionTimelineId);
-                return true;
-            }
+            return PlayEmoteVfxScrubTimeline(actor.Address);
         }
         catch (Exception ex)
         {
-            Plugin.Log.Debug(ex, $"Gpose Cast: emote VFX scrub failed for {actor.DisplayName}; hiding actor normally.");
+            // Optional native functionality must not prevent alpha hiding. Stop retrying
+            // for this plugin lifetime, but leave pending hides to finish normally.
+            emoteVfxScrubUnavailable = true;
+            sustainedEmoteVfxScrubs.Clear();
+            sustainedEmoteVfxScrubCursor = 0;
+            Plugin.Log.Warning(ex, $"Gpose Cast: emote VFX scrub failed for {actor.DisplayName}; disabling VFX scrubbing until plugin reload. Normal actor isolation remains available.");
             return false;
         }
+    }
+
+    // Keep the native API call out of the caller's JIT compilation. A changed managed
+    // signature can throw MissingMethodException before a method's own try block runs.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe bool PlayEmoteVfxScrubTimeline(nint address)
+    {
+        var native = (NativeCharacter*)address;
+        return native != null && native->Timeline.PlayActionTimeline(DanceActionTimelineId);
     }
 
     /// <summary>Restores a single hidden actor if it is still loaded.</summary>
