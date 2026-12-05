@@ -31,6 +31,7 @@ internal sealed class PoseBrowserTab
     private string? selectedFolderRelativePath;
     private string observedLibraryRoot = string.Empty;
     private bool previewRightDragActive;
+    private bool previewExpanded;
 
     private string? renamePoseRelativePath;
     private string renamePoseName = string.Empty;
@@ -608,14 +609,27 @@ internal sealed class PoseBrowserTab
         var hostSize = ImGui.GetWindowSize();
         var mainViewport = ImGui.GetMainViewport();
 
-        var companionWidth = 200f * scale;
-        var companionHeight = 360f * scale;
+        // Preserve the compact default, but offer a larger preview for high-resolution
+        // displays and users who need more space to inspect a pose.
+        var companionWidth = Math.Min((previewExpanded ? 360f : 200f) * scale, mainViewport.Size.X);
+        var companionHeight = Math.Min((previewExpanded ? 620f : 360f) * scale, mainViewport.Size.Y);
         var viewportRight = mainViewport.Pos.X + mainViewport.Size.X;
         var rightX = hostPosition.X + hostSize.X;
-        var leftX = hostPosition.X - companionWidth;
-        var companionX = rightX + companionWidth <= viewportRight
+        var rightSpace = Math.Max(0f, viewportRight - rightX);
+        var leftSpace = Math.Max(0f, hostPosition.X - mainViewport.Pos.X);
+
+        // Prefer the right side when it fits. If neither side has enough room, use
+        // the wider side and shrink the panel when there is at least compact space.
+        if (rightSpace < companionWidth && leftSpace < companionWidth)
+        {
+            var sideSpace = Math.Max(rightSpace, leftSpace);
+            if (sideSpace >= 200f * scale)
+                companionWidth = sideSpace;
+        }
+
+        var companionX = rightSpace >= companionWidth || (leftSpace < companionWidth && rightSpace >= leftSpace)
             ? rightX
-            : leftX;
+            : hostPosition.X - companionWidth;
 
         companionX = Math.Clamp(
             companionX,
@@ -644,13 +658,38 @@ internal sealed class PoseBrowserTab
         try
         {
             if (ImGui.Begin("##GposeCastPosePreviewCompanion", flags))
+            {
+                DrawPreviewControls();
                 Draw3dPreview();
+            }
             ImGui.End();
         }
         finally
         {
             ImGui.PopStyleVar();
         }
+    }
+
+    private void DrawPreviewControls()
+    {
+        var spacing = ImGui.GetStyle().ItemSpacing.X;
+        var available = ImGui.GetContentRegionAvail().X;
+        var toggleLabel = previewExpanded ? "Compact" : "Expand";
+        var toggleWidth = ImGui.CalcTextSize(toggleLabel).X + ImGui.GetStyle().FramePadding.X * 2f;
+        toggleWidth = Math.Min(toggleWidth, Math.Max(1f, (available - spacing) * 0.5f));
+
+        using (ImRaii.Disabled(!preview.HasSelectedActor || !viewport.IsActive))
+        {
+            if (ImGui.Button("Reset view", new Vector2(Math.Max(1f, available - toggleWidth - spacing), 0f)))
+                viewport.ResetView();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button($"{toggleLabel}##PosePreviewSize", new Vector2(toggleWidth, 0f)))
+            previewExpanded = !previewExpanded;
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(previewExpanded ? "Return to the compact preview" : "Enlarge the 3D pose preview");
     }
 
     private void Draw3dPreview()
@@ -670,7 +709,6 @@ internal sealed class PoseBrowserTab
             return;
         }
 
-        var scale = ImGuiHelpers.GlobalScale;
         var region = ImGui.GetContentRegionAvail();
         var aspect = textureWidth > 0 && textureHeight > 0
             ? textureWidth / (float)textureHeight
@@ -678,14 +716,13 @@ internal sealed class PoseBrowserTab
         if (!float.IsFinite(aspect) || aspect <= 0.1f || aspect > 3f)
             aspect = 0.6f;
 
-        var imageWidth = Math.Max(120f * scale, region.X);
+        // Fit the existing render texture into the available panel space without
+        // cropping or stretching, regardless of the selected preview size.
+        if (region.X <= 1f || region.Y <= 1f)
+            return;
+
+        var imageWidth = Math.Min(region.X, region.Y * aspect);
         var imageHeight = imageWidth / aspect;
-        var maxImageHeight = 320f * scale;
-        if (imageHeight > maxImageHeight)
-        {
-            imageHeight = maxImageHeight;
-            imageWidth = imageHeight * aspect;
-        }
 
         if (imageWidth < region.X)
             ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (region.X - imageWidth) * 0.5f);
@@ -717,8 +754,6 @@ internal sealed class PoseBrowserTab
                 previewRightDragActive = false;
         }
 
-        if (ImGui.Button("Reset view", new Vector2(Math.Max(80f * scale, ImGui.GetContentRegionAvail().X), 0f)))
-            viewport.ResetView();
     }
 
     private void OpenFolderPicker()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.2.0
+
+- Fixed actor isolation compatibility with the current FFXIVClientStructs timeline API.
+- Added a graceful fallback when emote VFX scrubbing is unavailable, avoiding repeated errors.
+- Updated Penumbra API to 5.19.2 and migrated event subscriptions to Luna.
+- Changed the VFX scrub animation from Dance to Air Quotes.
+- Added Expand/Compact controls for the private 3D pose preview.
+
 ## 0.9.1.0
 
 - Added actor picking, cast isolation, and supported overworld-player import for GPose workflows.

@@ -18,7 +18,7 @@ namespace GposeCast.Services;
 public sealed class VisibilityService
 {
     private const float HiddenAlpha = 0.0f;
-    private const ushort DanceActionTimelineId = 700;
+    private const ushort AirQuotesActionTimelineId = 688;
     private const int EmoteVfxScrubDelayFrames = 2;
     private const int MaxSustainedEmoteVfxScrubsPerFrame = 16;
 
@@ -298,8 +298,8 @@ public sealed class VisibilityService
     /// <summary>
     /// Applies the local-only animation used to clear lingering emote VFX before hiding.
     /// This uses the character timeline directly and does not send a chat command or talk
-    /// to the server. The timeline id is the base-game Dance animation seen in Brio as
-    /// "Dance / 700 emote/dance".
+    /// to the server. The timeline id is the base-game Air Quotes animation seen in Brio as
+    /// "Air Quotes / 688 emote/airquotes".
     /// </summary>
     private bool TryApplyEmoteVfxScrub(ActorEntry actor)
     {
@@ -328,7 +328,7 @@ public sealed class VisibilityService
     private static unsafe bool PlayEmoteVfxScrubTimeline(nint address)
     {
         var native = (NativeCharacter*)address;
-        return native != null && native->Timeline.PlayActionTimeline(DanceActionTimelineId);
+        return native != null && native->Timeline.PlayActionTimeline(AirQuotesActionTimelineId);
     }
 
     /// <summary>Restores a single hidden actor if it is still loaded.</summary>

@@ -102,7 +102,7 @@ public sealed class ConfigWindow : Window, IDisposable
         DrawCheckbox("Auto-hide new arrivals", nameof(Configuration.AutoHideNewArrivals), configuration.AutoHideNewArrivals, value => configuration.AutoHideNewArrivals = value);
         DrawCheckbox("Clear emote effects when isolating", nameof(Configuration.ClearEmoteVfxOnIsolation), configuration.ClearEmoteVfxOnIsolation, value => configuration.ClearEmoteVfxOnIsolation = value);
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Attempts to clear lingering emote VFX, such as glowsticks, before hiding non-picked players, then keeps the harmless local scrub active while they stay hidden.");
+            ImGui.SetTooltip("Attempts to clear lingering emote VFX, such as glowsticks, using a local idle animation before hiding non-picked players, then periodically repeats the scrub while they stay hidden.");
 
         ImGui.Spacing();
         ImGui.Separator();
